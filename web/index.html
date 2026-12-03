@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wind Fan Controller</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef1ee,#0f1412);--surface:light-dark(#fff,#171e1b);--sunken:light-dark(#f6f8f6,#121816);--ink:light-dark(#14201b,#e7eee9);--muted:light-dark(#5a6a63,#94a69d);--line:light-dark(#d9e0db,#28332e);--accent:light-dark(#0b6b4b,#4fd3a1);--on:light-dark(#fff,#06231a);--hot:light-dark(#c2412d,#ff8069);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);max-width:760px;margin:0 auto;padding:24px 16px;display:flex;flex-direction:column;gap:16px}
+h1{font-size:22px;letter-spacing:-.02em}h2{font-size:15px}p,small{color:var(--muted);font-size:13px}
+header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}
+section{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:14px}
+button{font:inherit;font-weight:600;cursor:pointer;border:1px solid transparent;border-radius:10px;padding:12px 18px;background:var(--accent);color:var(--on);transition:transform .1s ease-out}
+button:active{transform:scale(.97)}button:disabled{opacity:.4;cursor:default;transform:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
+#stop{background:var(--hot);color:light-dark(#fff,#2b0800);font-size:22px;padding:22px;letter-spacing:.04em}
+.status{flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.status strong{display:block;font-size:30px;letter-spacing:-.03em}.armed{border-color:var(--hot);box-shadow:0 0 0 1px var(--hot)}.armed strong{color:var(--hot)}
+label{display:grid;grid-template-columns:110px 1fr 64px;gap:12px;align-items:center;font-weight:600;font-size:13px}
+label output{text-align:right;font-variant-numeric:tabular-nums}input[type=range]{accent-color:var(--accent);width:100%}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>button{flex:1}
+.check{display:flex;gap:8px}
+button[aria-pressed=true]{background:var(--accent);color:var(--on);border-color:var(--accent)}
+canvas{width:100%;height:44px;background:#000;border-radius:10px}
+#message{min-height:1.5em;text-align:center}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1>Wind Fan Controller</h1><p>Soft start, wind presets and recorded patterns</p></header>
+<section id="demo" hidden><p><b>Demo mode.</b> A browser simulation: no hardware is connected.</p></section>
+<section id="status" class="status"><div><strong id="word">SAFE</strong><p id="hint">Outputs are off.</p></div><button id="arm" type="button">Take control and arm</button></section>
+<button id="stop" type="button">STOP <small style="color:inherit">space / esc</small></button>
+<section id="demoSwitch" hidden><label class="check"><input id="armSwitch" type="checkbox"> Simulated physical arm switch</label></section>
+<section><h2>Output <span id="out">0%</span></h2><canvas id="graph" width="600" height="100" aria-label="Output over the last 30 seconds"></canvas>
+<div class="row" id="modes"></div>
+<label>Strength<input id="level" type="range" min="0" max="100" value="40" data-unit="%"><output></output></label>
+<label>Speed cap<input id="cap" type="range" min="0" max="100" value="60" data-unit="%"><output></output></label>
+<label>Soft start<input id="ramp" type="range" min="3" max="30" value="8" data-unit=" s"><output></output></label>
+<div class="row"><button id="gust" type="button">Gust</button><button id="ease" type="button" class="ghost">Ramp down</button></div></section>
+<section><h2>Recorded pattern</h2><p id="tape">Nothing recorded.</p>
+<div class="row"><button id="record" type="button" class="ghost">Record</button><button id="play" type="button" class="ghost">Play loop</button></div>
+<p>Records the strength slider for up to 60 s. The speed cap and soft start still apply on playback.</p></section>
+<p id="message" role="status"></p>
+<script>
+
+const $ = (id) => document.getElementById(id);
+const demo = location.protocol === "file:" || location.search.includes("demo");
+let token = 0, state = {}, online = true;
+
+async function send(path, data) {
+  if (demo) return simulate(path, data || {});
+  const options = data === undefined ? { signal: AbortSignal.timeout(1500) }
+    : { method: "POST", headers: { "X-FX": "1" }, body: new URLSearchParams(data), signal: AbortSignal.timeout(1500) };
+  const response = await fetch(path, options);
+  return { ok: response.ok, ...(await response.json()) };
+}
+async function call(path, data, refused) {
+  try {
+    const result = await send(path, data);
+    online = true;
+    if (path === "/api/arm" && result.ok) token = result.token;
+    if (path === "/api/stop" || !result.armed) token = 0;
+    state = result;
+    // Background polling must not wipe a refusal the operator needs to read.
+    const background = path === "/api/beat" || path === "/api/state";
+    if (!result.ok) $("message").textContent = refused || "";
+    else if (!background || $("message").textContent.startsWith("No link")) $("message").textContent = "";
+  } catch {
+    online = false;
+    token = 0;
+    $("message").textContent = "No link to the node. Use the physical stop.";
+  }
+  show();
+}
+const command = (path, data, refused) => call(path, { token, ...data }, refused);
+function showStatus() {
+  const mine = state.armed && token;
+  $("status").className = "status" + (state.armed ? " armed" : "");
+  $("word").textContent = !online ? "NO LINK" : state.armed ? "ARMED" : "SAFE";
+  $("hint").textContent = state.armed && !mine ? "Another device has control. Stop still works." : mine ? "This device has control." : "Outputs are off.";
+  $("arm").hidden = !!state.armed;
+}
+$("stop").onclick = () => { token = 0; call("/api/stop", {}); };
+document.addEventListener("keydown", (event) => {
+  if (event.code === "Space" || event.key === "Escape") { event.preventDefault(); $("stop").click(); }
+});
+document.querySelectorAll("input[type=range]").forEach((input) => {
+  const draw = () => { input.nextElementSibling.value = input.dataset.zero && input.value === "0" ? input.dataset.zero : input.value + input.dataset.unit; };
+  input.addEventListener("input", draw);
+  draw();
+});
+// Heartbeat: if this stops arriving, the node disarms itself.
+let polling = false;
+setInterval(async () => {
+  if (polling) return;
+  polling = true;
+  if (token) await command("/api/beat", {}, "Control was lost.");
+  else await call("/api/state");
+  polling = false;
+}, 500);
+$("demo").hidden = !demo;
+
+
+// Browser copy of firmware/wind_node/wind.h, used only in demo mode.
+function noise(x) { x = (x ^ (x >>> 16)) >>> 0; x = Math.imul(x, 0x7feb352d) >>> 0; x = (x ^ (x >>> 15)) >>> 0; x = Math.imul(x, 0x846ca68b) >>> 0; return (x ^ (x >>> 16)) >>> 0; }
+const div = (a, b) => Math.trunc(a / b);
+function wander(t, p) { const a = noise(div(t, p) + 1) % 101, b = noise(div(t, p) + 2) % 101; return a + div((b - a) * (t % p), p); }
+function shape(mode, t) { return mode === 1 ? 100 : mode === 2 ? 55 + div(wander(t, 4000) * 25, 100) : mode === 3 ? 30 + div(wander(t, 2000) * 70, 100) : mode === 4 ? 70 + div(wander(t, 700) * 30, 100) : 0; }
+const sim = { armed: false, token: 0, beat: 0, mode: 0, level: 0, cap: 60, ramp: 8, output: 0, recording: false, tape: [], gust: null, modeStart: 0, recordStart: 0, last: 0 };
+function halt() { Object.assign(sim, { mode: 0, level: 0, output: 0, recording: false, gust: null }); }
+function simTick() {
+  const now = Math.floor(performance.now()), dt = Math.min(now - sim.last, 100);
+  sim.last = now;
+  if (sim.armed && (!$("armSwitch").checked || now - sim.beat > 2000)) sim.armed = false;
+  if (!sim.armed) halt();
+  if (sim.gust !== null && now - sim.gust >= 3000) sim.gust = null;
+  if (sim.recording) { while (sim.tape.length < 300 && now - sim.recordStart >= sim.tape.length * 200) sim.tape.push(sim.level); if (sim.tape.length >= 300) sim.recording = false; }
+  let want = 0;
+  if (sim.mode) {
+    want = sim.mode === 5 ? sim.tape[div(now - sim.modeStart, 200) % sim.tape.length] : div(shape(sim.mode, now - sim.modeStart) * sim.level, 100);
+    if (sim.gust !== null) want = 100;
+    want = Math.min(want, sim.cap);
+  }
+  const target = want * 100;
+  if (sim.output < target) sim.output = Math.min(sim.output + div(10 * dt, sim.ramp), target);
+  else sim.output = Math.max(sim.output - div(10 * dt, 3), target);
+}
+if (demo) setInterval(simTick, 20);
+function simulate(path, d) {
+  simTick();
+  const now = Math.floor(performance.now()), mine = sim.armed && +d.token === sim.token;
+  let ok = true, fresh = 0;
+  if (path === "/api/arm") { ok = $("armSwitch").checked && !sim.armed; if (ok) { sim.armed = true; fresh = sim.token = 1 + Math.floor(Math.random() * 1e9); sim.beat = now; } }
+  if (path === "/api/stop") { sim.armed = false; halt(); }
+  if (path === "/api/beat") { ok = mine; if (ok) sim.beat = now; }
+  if (path === "/api/set") {
+    ok = mine && !(+d.mode === 5 && sim.tape.length < 5);
+    if (ok) { if (+d.mode !== 1) sim.recording = false; if (+d.mode !== sim.mode) sim.modeStart = now; Object.assign(sim, { mode: +d.mode, level: +d.level, cap: +d.cap, ramp: +d.ramp }); }
+  }
+  if (path === "/api/gust") { ok = mine && sim.mode !== 0 && sim.gust === null; if (ok) sim.gust = now; }
+  if (path === "/api/record") {
+    if (+d.on) { ok = mine && !sim.recording && sim.mode === 1; if (ok) { sim.recording = true; sim.tape = []; sim.recordStart = now; } }
+    else { ok = mine && sim.recording; sim.recording = false; }
+  }
+  return { ok, armed: sim.armed, switch: $("armSwitch").checked, mode: sim.mode, level: sim.level, cap: sim.cap, ramp: sim.ramp, output: div(sim.output, 100), recording: sim.recording, recorded: sim.tape.length, token: fresh };
+}
+const MODES = ["Steady", "Breeze", "Gusty", "Storm"];
+const history = new Array(60).fill(0);
+const settings = (mode) => ({ mode, level: $("level").value, cap: $("cap").value, ramp: $("ramp").value });
+const apply = (mode) => command("/api/set", settings(mode), "Refused.");
+MODES.forEach((name, i) => {
+  const button = document.createElement("button");
+  button.type = "button"; button.className = "ghost"; button.textContent = name;
+  button.onclick = () => apply(i + 1);
+  $("modes").append(button);
+});
+// Send slider changes a few times a second at most, so the node is not flooded.
+let changed = false;
+["level", "cap", "ramp"].forEach((id) => $(id).addEventListener("input", () => { changed = true; }));
+setInterval(() => { if (changed && token) apply(state.mode); changed = false; }, 150);
+$("demoSwitch").hidden = !demo;
+function show() {
+  showStatus();
+  const mine = !!(state.armed && token);
+  if (!state.armed && state.switch === false) $("hint").textContent = "Physical arm switch is off.";
+  $("arm").disabled = !state.switch;
+  const output = online ? state.output || 0 : 0;
+  $("out").textContent = online ? output + "%" : "unknown";
+  [...$("modes").children].forEach((b, i) => { b.disabled = !mine; b.setAttribute("aria-pressed", !!state.armed && state.mode === i + 1); });
+  ["level", "cap", "ramp"].forEach((id) => { $(id).disabled = !mine; });
+  $("gust").disabled = !mine || !state.mode;
+  $("ease").disabled = !mine || !state.mode;
+  $("record").disabled = !mine || (!state.recording && state.mode !== 1);
+  $("record").textContent = state.recording ? "Stop recording" : "Record";
+  $("play").disabled = !mine || state.recorded < 5;
+  $("play").setAttribute("aria-pressed", !!state.armed && state.mode === 5);
+  $("tape").textContent = state.recorded ? `${(state.recorded / 5).toFixed(1)} s recorded${state.recording ? ", recording" : ""}.` : "Nothing recorded.";
+}
+setInterval(() => {
+  history.push(online ? state.output || 0 : 0); history.shift();
+  const context = $("graph").getContext("2d");
+  context.clearRect(0, 0, 600, 100);
+  context.fillStyle = "#4fd3a1";
+  history.forEach((v, i) => context.fillRect(i * 10 + 1, 100 - v, 8, v));
+}, 500);
+$("arm").onclick = async () => { await call("/api/arm", {}, "Could not arm. Check the physical switch."); };
+$("gust").onclick = () => command("/api/gust", {}, "A gust is already running.");
+$("ease").onclick = () => apply(0);
+$("record").onclick = () => command("/api/record", { on: state.recording ? 0 : 1 }, "Choose Steady before recording.");
+$("play").onclick = () => apply(5);
+call("/api/state");
+
+</script>
+</body>
+</html>
