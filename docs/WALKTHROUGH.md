@@ -1,6 +1,6 @@
 # Wind Fan Controller: walkthrough
 
-> **Prototype.** Not yet compiled for or tested on real hardware. A fan that starts unexpectedly can
+> **Prototype.** Compiles for ESP32, but not yet tested on real hardware. A fan that starts unexpectedly can
 > injure people. Bench test with the motor disconnected first.
 
 ## 1. What it does
@@ -68,6 +68,8 @@ Have a qualified electrician install and set up the drive.
 - Motor overload protection, earth leakage protection suited to drives, and a fixed fan guard.
 
 ## 6. Load the firmware
+
+Compile checked on 3 December 2026 with arduino-cli 1.6.0, esp32 core 4.0.0, board **ESP32 Dev Module**.
 
 1. Install the Arduino IDE and the **esp32** boards package by Espressif, version 3 or newer.
 2. In `firmware/wind_node/`, copy `secrets.example.h` to `secrets.h` and set a password.
